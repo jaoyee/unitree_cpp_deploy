@@ -37,7 +37,11 @@ std::unordered_map<int, JointPosUdpState> joint_pos_udp_states;
 State_RLBase::State_RLBase(int state_mode, std::string state_string)
 : FSMState(state_mode, state_string) 
 {
+    policy_name = state_string;
     auto cfg = param::config["FSM"][state_string];
+    if (cfg["transition_duration_s"]) {
+        transition_duration_s = std::max(0.0, cfg["transition_duration_s"].as<double>());
+    }
     
     // Check if policy_dir exists and is not null
     if (!cfg["policy_dir"] || cfg["policy_dir"].IsNull()) {
@@ -162,8 +166,31 @@ void State_RLBase::run()
     }
 
     auto action = env->action_manager->processed_actions();
+    float transition_alpha = 1.0f;
+    if (transition_duration_s > 0.0) {
+        const auto elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - transition_start_time
+        ).count();
+        transition_alpha = static_cast<float>(
+            std::clamp(elapsed / transition_duration_s, 0.0, 1.0)
+        );
+    }
+
+    for (int i = 0; i < env->robot->data.joint_stiffness.size(); ++i) {
+        const float target_kp = env->robot->data.joint_stiffness[i];
+        const float target_kd = env->robot->data.joint_damping[i];
+        const float entry_kp = i < transition_entry_kp.size() ? transition_entry_kp[i] : target_kp;
+        const float entry_kd = i < transition_entry_kd.size() ? transition_entry_kd[i] : target_kd;
+        lowcmd->msg_.motor_cmd()[i].kp() = entry_kp + transition_alpha * (target_kp - entry_kp);
+        lowcmd->msg_.motor_cmd()[i].kd() = entry_kd + transition_alpha * (target_kd - entry_kd);
+    }
     for(int i(0); i < env->robot->data.joint_ids_map.size(); i++) {
-        lowcmd->msg_.motor_cmd()[env->robot->data.joint_ids_map[i]].q() = action[i];
+        const int motor_id = env->robot->data.joint_ids_map[i];
+        const float entry_q = motor_id < transition_entry_q.size()
+            ? transition_entry_q[motor_id]
+            : action[i];
+        lowcmd->msg_.motor_cmd()[motor_id].q() =
+            entry_q + transition_alpha * (action[i] - entry_q);
     }
 
     auto udp_it = joint_pos_udp_states.find(getState());
@@ -205,6 +232,30 @@ void State_RLBase::run()
             std::stringstream ss_wall;
             ss_wall << std::put_time(std::localtime(&now_c), "%H:%M:%S") << '.' << std::setw(2) << std::setfill('0') << (ms / 10);
             logger->add("wall_time", ss_wall.str());
+
+            logger->add("policy_name", policy_name);
+            logger->add("policy_state_id", static_cast<float>(getState()));
+            logger->add("episode_step", static_cast<float>(env->episode_length));
+            const auto obs_it = env->last_observations.find("obs");
+            if (obs_it != env->last_observations.end()) {
+                logger->add("policy_obs", obs_it->second);
+            } else if (env->last_observations.size() == 1) {
+                logger->add("policy_obs", env->last_observations.begin()->second);
+            }
+            const auto raw_action_it = env->last_inference_results.find("actions");
+            if (raw_action_it != env->last_inference_results.end()) {
+                logger->add("raw_policy_action", raw_action_it->second);
+            } else if (!env->last_inference_results.empty()) {
+                logger->add("raw_policy_action", env->last_inference_results.begin()->second);
+            }
+            // This is the normalized action accepted by ActionManager before
+            // scale/offset conversion to q_des. RWM datasets use this action
+            // as the transition input.
+            logger->add("effective_policy_action", env->action_manager->action());
+            logger->add(
+                "unsafe_orientation",
+                isaaclab::mdp::bad_orientation(env.get(), 2.0) ? 1.0f : 0.0f
+            );
 
             logger->add("q_des", action);
             std::vector<float> q, dq, tau, temp;

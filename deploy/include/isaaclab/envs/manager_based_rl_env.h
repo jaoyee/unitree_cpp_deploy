@@ -13,6 +13,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <unordered_map>
 
 namespace isaaclab
 {
@@ -91,6 +92,7 @@ public:
             throw std::runtime_error("ManagerBasedRLEnv::step requires observation_manager, action_manager and alg");
         }
         auto obs = observation_manager->compute();
+        last_observations = obs;
         
         last_inference_results = alg->forward(obs);
         
@@ -116,6 +118,7 @@ public:
     float global_phase = 0.0f;
     
     std::map<std::string, std::vector<float>> last_inference_results;
+    std::unordered_map<std::string, std::vector<float>> last_observations;
 
     // Fixed command control
     bool fixed_command_enabled = false;
